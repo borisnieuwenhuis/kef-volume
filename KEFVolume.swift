@@ -1,3 +1,4 @@
+import AVKit
 import SwiftUI
 
 let speakerHost = ProcessInfo.processInfo.environment["KEF_HOST"] ?? "lsxlite-841715063b20.local"
@@ -12,6 +13,8 @@ final class Speaker: ObservableObject {
     @Published var subtitle = ""
     @Published var artwork: URL?
     @Published var playing = false
+    // Playing from the network, not AirPlay or a physical input; another stream would replace it.
+    @Published var streaming = false
     private var pendingSend: Task<Void, Never>?
     private let radio = RadioStreamLookup()
 
@@ -60,6 +63,8 @@ final class Speaker: ObservableObject {
         }
         // Assigning a @Published property re-renders even when the value is the same, which makes the popover flicker.
         if playing != newPlaying { playing = newPlaying }
+        let newStreaming = newPlaying && physical == "wifi" && service.lowercased() != "airplay"
+        if streaming != newStreaming { streaming = newStreaming }
         if source != newSource { source = newSource }
         if title != newTitle { title = newTitle }
         if subtitle != newSubtitle { subtitle = newSubtitle }
@@ -73,7 +78,7 @@ final class Speaker: ObservableObject {
         "fiphiphop": 95, "fipsacrefrancais": 96, "fipcultes": 709,
     ]
 
-    private static func fipNowPlaying(stream: String, title: String) async -> (title: String, artist: String, cover: URL?)? {
+    static func fipNowPlaying(stream: String, title: String) async -> (title: String, artist: String, cover: URL?)? {
         func key(_ s: String) -> String {
             s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil).filter(\.isLetter)
         }
@@ -163,12 +168,27 @@ final class Speaker: ObservableObject {
         Task { await post(path: "settings:/mediaPlayer/mute", value: #"{"type":"bool_","bool_":\#(on)}"#) }
     }
 
-    private func post(path: String, value: String) async {
+    private func post(path: String, value: String, roles: String = "value") async {
         var request = URLRequest(url: URL(string: "http://\(speakerHost)/api/setData")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = #"{"path":"\#(path)","roles":"value","value":\#(value)}"#.data(using: .utf8)
+        request.httpBody = #"{"path":"\#(path)","roles":"\#(roles)","value":\#(value)}"#.data(using: .utf8)
         _ = try? await URLSession.shared.data(for: request)
+    }
+
+    func play(_ station: FipStation) async {
+        let value = #"""
+        {"control":"play","mediaRoles":{"type":"audio","audioType":"audioBroadcast","title":"\#(station.name)",
+        "mediaData":{"metaData":{"serviceID":"UPnP","live":true,"radioStation":true,"organization":"\#(station.slug)-hifi.aac"},
+        "resources":[{"uri":"\#(station.url.absoluteString)","mimeType":"audio/aac"}]}}}
+        """#
+        await post(path: "player:player/control", value: value, roles: "activate")
+        await refreshNowPlaying()
+    }
+
+    func stop() async {
+        await post(path: "player:player/control", value: #"{"control":"stop"}"#, roles: "activate")
+        await refreshNowPlaying()
     }
 
     // Slider drags fire many changes; only send the last one.
@@ -201,6 +221,75 @@ final class Speaker: ObservableObject {
 }
 
 typealias Song = (title: String, artist: String, cover: URL?)
+
+struct FipStation: Identifiable, Hashable {
+    let name: String
+    let slug: String
+    var id: String { slug }
+    var url: URL { URL(string: "https://icecast.radiofrance.fr/\(slug)-hifi.aac")! }
+
+    static let all = [
+        FipStation(name: "FIP", slug: "fip"),
+        FipStation(name: "FIP Rock", slug: "fiprock"),
+        FipStation(name: "FIP Jazz", slug: "fipjazz"),
+        FipStation(name: "FIP Groove", slug: "fipgroove"),
+        FipStation(name: "FIP Monde", slug: "fipworld"),
+        FipStation(name: "FIP Nouveautés", slug: "fipnouveautes"),
+        FipStation(name: "FIP Reggae", slug: "fipreggae"),
+        FipStation(name: "FIP Électro", slug: "fipelectro"),
+        FipStation(name: "FIP Metal", slug: "fipmetal"),
+        FipStation(name: "FIP Pop", slug: "fippop"),
+        FipStation(name: "FIP Hip-Hop", slug: "fiphiphop"),
+        FipStation(name: "FIP Sacré Français", slug: "fipsacrefrancais"),
+        FipStation(name: "FIP Cultes", slug: "fipcultes"),
+    ]
+}
+
+enum RadioOutput: Hashable { case kef, mac }
+
+@MainActor
+final class MacRadio: ObservableObject {
+    @Published var output = RadioOutput.kef
+    @Published private(set) var station: FipStation?
+    @Published private(set) var song: Song?
+    @Published var volume: Double = 100 { didSet { player.volume = Float(volume / 100) } }
+    @Published var muted = false { didSet { player.isMuted = muted } }
+    let player = AVPlayer()
+
+    func play(_ station: FipStation) {
+        player.replaceCurrentItem(with: AVPlayerItem(url: station.url))
+        player.play()
+        self.station = station
+        song = nil
+        Task { await refreshSong() }
+    }
+
+    func stop() {
+        player.replaceCurrentItem(with: nil)
+        station = nil
+        song = nil
+    }
+
+    func refreshSong() async {
+        guard let station else { return }
+        let new = await Speaker.fipNowPlaying(stream: station.slug, title: station.name)
+        if song?.title != new?.title || song?.artist != new?.artist { song = new }
+    }
+}
+
+// The system output picker, scoped to the in-app player so the rest of the Mac's audio is untouched.
+struct RoutePicker: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.player = player
+        view.isRoutePickerButtonBordered = false
+        return view
+    }
+
+    func updateNSView(_ view: AVRoutePickerView, context: Context) {}
+}
 
 // The speaker never exposes a radio station's real stream URL, so the station is looked up by name
 // in the public radio-browser.info directory and the song is read from the stream's ICY metadata.
@@ -297,67 +386,89 @@ final class RadioStreamLookup {
 @main
 struct KEFVolumeApp: App {
     @StateObject private var speaker = Speaker()
+    @StateObject private var radio = MacRadio()
 
     var body: some Scene {
         MenuBarExtra {
+            let onMac = radio.station != nil
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("KEF LSX II").font(.headline)
+                    Text(onMac ? "This Mac" : "KEF LSX II").font(.headline)
                     Spacer()
-                    Text(speaker.reachable ? "\(speaker.mood) \(Int(speaker.volume))" : "\(speaker.mood) offline")
-                        .monospacedDigit().foregroundStyle(.secondary)
-                }
-                if speaker.reachable && !speaker.source.isEmpty {
-                    HStack(spacing: 10) {
-                        AsyncImage(url: speaker.artwork) { image in
-                            image.resizable().scaledToFill()
-                        } placeholder: {
-                            Image(systemName: speaker.sourceIcon)
-                                .font(.title2).foregroundStyle(.secondary)
-                        }
-                        .frame(width: 44, height: 44)
-                        .background(.quaternary)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Label(speaker.source, systemImage: speaker.sourceIcon)
-                                .font(.caption).foregroundStyle(.secondary)
-                            if !speaker.title.isEmpty {
-                                Text(speaker.title).font(.callout.weight(.medium)).lineLimit(1)
-                            }
-                            if !speaker.subtitle.isEmpty {
-                                Text(speaker.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                        }
-                        Spacer(minLength: 0)
-                        if !speaker.title.isEmpty && !speaker.playing {
-                            Image(systemName: "pause.fill").foregroundStyle(.secondary)
+                    Group {
+                        if onMac {
+                            Text("\(Int(radio.volume))")
+                        } else {
+                            Text(speaker.reachable ? "\(speaker.mood) \(Int(speaker.volume))" : "\(speaker.mood) offline")
                         }
                     }
+                    .monospacedDigit().foregroundStyle(.secondary)
+                }
+                if let station = radio.station {
+                    NowPlayingRow(
+                        source: station.name, icon: "laptopcomputer",
+                        title: radio.song?.title ?? "", subtitle: radio.song?.artist ?? "",
+                        artwork: radio.song?.cover, paused: false, onStop: { radio.stop() })
+                } else if speaker.reachable && !speaker.source.isEmpty {
+                    NowPlayingRow(
+                        source: speaker.source, icon: speaker.sourceIcon,
+                        title: speaker.title, subtitle: speaker.subtitle, artwork: speaker.artwork,
+                        paused: !speaker.title.isEmpty && !speaker.playing,
+                        onStop: speaker.streaming ? { Task { await speaker.stop() } } : nil)
                 }
                 HStack {
-                    Button { speaker.step(-5) } label: { Image(systemName: "speaker.minus") }
+                    Button { step(-5, onMac: onMac) } label: { Image(systemName: "speaker.minus") }
                         .buttonStyle(.borderless)
-                    Slider(value: $speaker.volume, in: 0...100)
-                        .onChange(of: speaker.volume) { _, v in speaker.set(v) }
-                    Button { speaker.step(5) } label: { Image(systemName: "speaker.plus") }
+                    Slider(value: Binding(
+                        get: { onMac ? radio.volume : speaker.volume },
+                        set: { v in
+                            if onMac { radio.volume = v } else { speaker.volume = v; speaker.set(v) }
+                        }), in: 0...100)
+                    Button { step(5, onMac: onMac) } label: { Image(systemName: "speaker.plus") }
                         .buttonStyle(.borderless)
                 }
-                .disabled(!speaker.reachable)
-                Toggle("Mute 🤫", isOn: Binding(get: { speaker.muted }, set: { speaker.setMuted($0) }))
+                .disabled(!onMac && !speaker.reachable)
+                Toggle("Mute 🤫", isOn: Binding(
+                    get: { onMac ? radio.muted : speaker.muted },
+                    set: { if onMac { radio.muted = $0 } else { speaker.setMuted($0) } }))
                     .toggleStyle(.checkbox)
-                    .disabled(!speaker.reachable)
+                    .disabled(!onMac && !speaker.reachable)
+                Divider()
+                HStack {
+                    Menu {
+                        ForEach(FipStation.all) { station in
+                            Button(station.name) { play(station) }
+                        }
+                    } label: {
+                        Label("FIP", systemImage: "antenna.radiowaves.left.and.right")
+                    }
+                    .fixedSize()
+                    Picker("Play on", selection: $radio.output) {
+                        Text("KEF").tag(RadioOutput.kef)
+                        Text("This Mac").tag(RadioOutput.mac)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .onChange(of: radio.output) { _, _ in moveStation() }
+                    if radio.output == .mac {
+                        RoutePicker(player: radio.player)
+                            .frame(width: 22, height: 22)
+                            .help("Choose the Mac output")
+                    }
+                }
                 Divider()
                 Button("Quit") { NSApplication.shared.terminate(nil) }
                     .buttonStyle(.borderless)
             }
             .padding(12)
-            .frame(width: 260)
+            .frame(width: 300)
             .task { await speaker.refresh() }
             .onAppear { Task { await speaker.refresh() } }
             // Track changes happen on the speaker side, so poll while the popover is open.
             .task {
                 while !Task.isCancelled {
                     await speaker.refreshNowPlaying()
+                    await radio.refreshSong()
                     try? await Task.sleep(for: .seconds(3))
                 }
             }
@@ -365,5 +476,72 @@ struct KEFVolumeApp: App {
             Image(systemName: speaker.muted ? "speaker.slash.fill" : "hifispeaker.fill")
         }
         .menuBarExtraStyle(.window)
+    }
+
+    // One station plays at a time, so starting it on one output stops the other.
+    private func play(_ station: FipStation) {
+        switch radio.output {
+        case .kef:
+            radio.stop()
+            Task { await speaker.play(station) }
+        case .mac:
+            if speaker.streaming { Task { await speaker.stop() } }
+            radio.play(station)
+        }
+    }
+
+    // Flipping the output carries the playing station over to it.
+    private func moveStation() {
+        let station = radio.station
+            ?? (speaker.streaming ? FipStation.all.first { $0.name == speaker.source } : nil)
+        if let station { play(station) }
+    }
+
+    private func step(_ delta: Double, onMac: Bool) {
+        if onMac {
+            radio.volume = min(100, max(0, radio.volume + delta))
+        } else {
+            speaker.step(delta)
+        }
+    }
+}
+
+struct NowPlayingRow: View {
+    let source: String
+    let icon: String
+    let title: String
+    let subtitle: String
+    let artwork: URL?
+    let paused: Bool
+    let onStop: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 10) {
+            AsyncImage(url: artwork) { image in
+                image.resizable().scaledToFill()
+            } placeholder: {
+                Image(systemName: icon).font(.title2).foregroundStyle(.secondary)
+            }
+            .frame(width: 44, height: 44)
+            .background(.quaternary)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            VStack(alignment: .leading, spacing: 2) {
+                Label(source, systemImage: icon).font(.caption).foregroundStyle(.secondary)
+                if !title.isEmpty {
+                    Text(title).font(.callout.weight(.medium)).lineLimit(1)
+                }
+                if !subtitle.isEmpty {
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+            if paused {
+                Image(systemName: "pause.fill").foregroundStyle(.secondary)
+            }
+            if let onStop {
+                Button(action: onStop) { Image(systemName: "stop.fill") }
+                    .buttonStyle(.borderless).help("Stop")
+            }
+        }
     }
 }
