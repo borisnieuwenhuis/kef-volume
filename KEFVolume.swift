@@ -467,13 +467,17 @@ struct KEFVolumeApp: App {
             // Track changes happen on the speaker side, so poll while the popover is open.
             .task {
                 while !Task.isCancelled {
+                    // Also re-checks reachability, so the popover recovers when the speaker or network comes back.
+                    if !speaker.reachable { await speaker.refresh() }
                     await speaker.refreshNowPlaying()
                     await radio.refreshSong()
                     try? await Task.sleep(for: .seconds(3))
                 }
             }
         } label: {
-            Image(systemName: speaker.muted ? "speaker.slash.fill" : "hifispeaker.fill")
+            Image(nsImage: menuBarIcon(
+                speaker.muted ? "speaker.slash.fill" : "hifispeaker.fill",
+                color: speaker.muted ? .systemRed : .systemOrange))
         }
         .menuBarExtraStyle(.window)
     }
@@ -504,6 +508,16 @@ struct KEFVolumeApp: App {
             speaker.step(delta)
         }
     }
+}
+
+// Menu bar images are drawn as monochrome templates unless marked otherwise.
+func menuBarIcon(_ name: String, color: NSColor) -> NSImage {
+    let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+    let image = NSImage(systemSymbolName: name, accessibilityDescription: "KEF Volume")?
+        .withSymbolConfiguration(config) ?? NSImage()
+    image.isTemplate = false
+    return image
 }
 
 struct NowPlayingRow: View {
