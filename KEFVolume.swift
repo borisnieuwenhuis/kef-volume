@@ -1,4 +1,5 @@
 import AVKit
+import ServiceManagement
 import SwiftUI
 
 let speakerHost = ProcessInfo.processInfo.environment["KEF_HOST"] ?? "lsxlite-841715063b20.local"
@@ -17,6 +18,15 @@ final class Speaker: ObservableObject {
     @Published var streaming = false
     private var pendingSend: Task<Void, Never>?
     private let radio = RadioStreamLookup()
+
+    init() {
+        Task {
+            while !Task.isCancelled {
+                await refresh()
+                try? await Task.sleep(for: .seconds(30))
+            }
+        }
+    }
 
     private func getValue(_ path: String) async -> [String: Any]? {
         guard let url = URL(string: "http://\(speakerHost)/api/getData?path=\(path)&roles=value"),
@@ -388,6 +398,14 @@ struct KEFVolumeApp: App {
     @StateObject private var speaker = Speaker()
     @StateObject private var radio = MacRadio()
 
+    init() {
+        // Registered once, so turning it off in Login Items settings sticks.
+        let key = "registeredLoginItem"
+        if !UserDefaults.standard.bool(forKey: key), (try? SMAppService.mainApp.register()) != nil {
+            UserDefaults.standard.set(true, forKey: key)
+        }
+    }
+
     var body: some Scene {
         MenuBarExtra {
             let onMac = radio.station != nil
@@ -476,8 +494,7 @@ struct KEFVolumeApp: App {
             }
         } label: {
             Image(nsImage: menuBarIcon(
-                speaker.muted ? "speaker.slash.fill" : "hifispeaker.fill",
-                color: speaker.muted ? .systemRed : .systemOrange))
+                speaker.muted ? "speaker.slash.fill" : "hifispeaker.fill", emoji: speaker.mood))
         }
         .menuBarExtraStyle(.window)
     }
@@ -510,12 +527,24 @@ struct KEFVolumeApp: App {
     }
 }
 
-// Menu bar images are drawn as monochrome templates unless marked otherwise.
-func menuBarIcon(_ name: String, color: NSColor) -> NSImage {
-    let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-        .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
-    let image = NSImage(systemSymbolName: name, accessibilityDescription: "KEF Volume")?
-        .withSymbolConfiguration(config) ?? NSImage()
+// A template image would turn the emoji grey, so the symbol is tinted by hand with the menu bar's
+// text color, which the drawing handler resolves for light and dark menu bars on every draw.
+func menuBarIcon(_ name: String, emoji: String) -> NSImage {
+    let font = NSFont.systemFont(ofSize: 13)
+    let emojiText = NSAttributedString(string: emoji, attributes: [.font: font])
+    let symbol = NSImage(systemSymbolName: name, accessibilityDescription: "KEF Volume")?
+        .withSymbolConfiguration(.init(pointSize: 14, weight: .regular)) ?? NSImage()
+    let gap: CGFloat = 3
+    let height = max(symbol.size.height, emojiText.size().height)
+    let size = NSSize(width: ceil(symbol.size.width + gap + emojiText.size().width), height: ceil(height))
+    let image = NSImage(size: size, flipped: false) { _ in
+        let symbolRect = NSRect(x: 0, y: (height - symbol.size.height) / 2, width: symbol.size.width, height: symbol.size.height)
+        symbol.draw(in: symbolRect)
+        NSColor.labelColor.set()
+        symbolRect.fill(using: .sourceAtop)
+        emojiText.draw(at: NSPoint(x: symbol.size.width + gap, y: (height - emojiText.size().height) / 2))
+        return true
+    }
     image.isTemplate = false
     return image
 }
